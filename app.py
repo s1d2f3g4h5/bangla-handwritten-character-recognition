@@ -2,7 +2,6 @@ import streamlit as st
 import tensorflow as tf
 import numpy as np
 import pandas as pd
-import cv2
 
 from PIL import Image, ImageOps
 from pathlib import Path
@@ -45,101 +44,46 @@ def load_mapping():
 
 # ==========================================
 # PREPROCESS IMAGE
-# Keep the original CNN preprocessing unchanged.
+# Match the exact preprocessing used during CNN training
+# and the verified inference cell in the training notebook.
 # ==========================================
 
 def preprocess_image(image):
+    # 1. Correct image orientation and convert to grayscale.
+    gray_image = ImageOps.exif_transpose(image).convert("L")
+    image_array = np.asarray(gray_image, dtype=np.uint8)
 
-    gray = np.array(
-        ImageOps.exif_transpose(image).convert("L")
-    )
-
-    # Blur
-    blurred = cv2.GaussianBlur(
-        gray, (3, 3), 0
-    )
-
-    # Detect foreground
-    border = np.concatenate([
-        blurred[0, :],
-        blurred[-1, :],
-        blurred[:, 0],
-        blurred[:, -1]
-    ])
-
-    if np.median(border) > 127:
-        _, binary = cv2.threshold(
-            blurred, 0, 255,
-            cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
-        )
+    # 2. Match the training notebook's inference polarity:
+    #    white-paper / white-canvas background -> invert to black
+    #    dark background -> keep as-is.
+    if np.median(image_array) > 127:
+        model_image = ImageOps.invert(gray_image)
     else:
-        _, binary = cv2.threshold(
-            blurred, 0, 255,
-            cv2.THRESH_BINARY + cv2.THRESH_OTSU
-        )
+        model_image = gray_image.copy()
 
-    # Remove very small components
-    count, labels, stats, _ = (
-        cv2.connectedComponentsWithStats(
-            binary, 8
-        )
+    # 3. Match training exactly:
+    #    grayscale uint8 -> resize_with_pad(64, 64) -> float32 / 255.
+    tensor = tf.convert_to_tensor(
+        np.asarray(model_image)[..., None]
     )
 
-    clean = np.zeros_like(binary)
-
-    for i in range(1, count):
-        if stats[i, cv2.CC_STAT_AREA] >= 3:
-            clean[labels == i] = 255
-
-    # Find character bounding box
-    ys, xs = np.where(clean > 0)
-
-    if len(xs) == 0:
-        raise ValueError("No handwriting detected.")
-
-    x1, x2 = xs.min(), xs.max() + 1
-    y1, y2 = ys.min(), ys.max() + 1
-
-    pad_x = max(5, int((x2 - x1) * 0.12))
-    pad_y = max(5, int((y2 - y1) * 0.12))
-
-    x1 = max(0, x1 - pad_x)
-    x2 = min(clean.shape[1], x2 + pad_x)
-
-    y1 = max(0, y1 - pad_y)
-    y2 = min(clean.shape[0], y2 + pad_y)
-
-    cropped = clean[y1:y2, x1:x2]
-
-    # Resize with aspect ratio
-    h, w = cropped.shape
-    scale = 52 / max(h, w)
-
-    new_w = max(1, int(w * scale))
-    new_h = max(1, int(h * scale))
-
-    resized = cv2.resize(
-        cropped,
-        (new_w, new_h),
-        interpolation=cv2.INTER_AREA
+    tensor = tf.image.resize_with_pad(
+        tensor,
+        64,
+        64
     )
 
-    # Center on 64x64 canvas
-    canvas = np.zeros((64, 64), dtype=np.uint8)
+    tensor = tf.cast(tensor, tf.float32) / 255.0
+    tensor = tf.ensure_shape(tensor, (64, 64, 1))
 
-    sx = (64 - new_w) // 2
-    sy = (64 - new_h) // 2
+    # Preview uses the same 64x64 pixels sent to the CNN.
+    processed_preview = np.clip(
+        tensor.numpy()[:, :, 0] * 255.0,
+        0,
+        255
+    ).astype(np.uint8)
 
-    canvas[
-        sy:sy + new_h,
-        sx:sx + new_w
-    ] = resized
-
-    tensor = canvas.astype(
-        np.float32
-    ) / 255.0
-
-    return tensor[..., None], canvas
+    return tensor.numpy(), processed_preview
 
 
 # ==========================================
@@ -284,7 +228,8 @@ with draw_tab:
                 model = load_model()
                 mapping = load_mapping()
 
-                # Drawable canvas returns RGBA image data.
+                # Drawable canvas returns RGBA. Convert to RGB; shared preprocessing
+                # then inverts the white canvas to the model's black background.
                 drawing_image = Image.fromarray(
                     canvas_result.image_data.astype(np.uint8)
                 ).convert("RGB")
