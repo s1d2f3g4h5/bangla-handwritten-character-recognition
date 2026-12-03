@@ -197,8 +197,103 @@ def preprocess_image(image):
 # PREDICTION
 # ==========================================
 
+
+def preprocess_uploaded_image(image):
+    gray = np.array(
+        ImageOps.exif_transpose(image).convert("L")
+    )
+
+    blurred = cv2.GaussianBlur(gray, (3, 3), 0)
+
+    border = np.concatenate([
+        blurred[0, :], blurred[-1, :],
+        blurred[:, 0], blurred[:, -1]
+    ])
+
+    mode = (
+        cv2.THRESH_BINARY_INV
+        if np.median(border) > 127
+        else cv2.THRESH_BINARY
+    )
+
+    _, binary = cv2.threshold(
+        blurred, 0, 255,
+        mode + cv2.THRESH_OTSU
+    )
+
+    # Remove isolated noise
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(
+        binary, connectivity=8
+    )
+
+    if n <= 1:
+        raise ValueError("No handwriting detected.")
+
+    largest = stats[1:, cv2.CC_STAT_AREA].max()
+    minimum = max(3, int(largest * 0.01))
+
+    clean = np.zeros_like(binary)
+
+    for i in range(1, n):
+        if stats[i, cv2.CC_STAT_AREA] >= minimum:
+            clean[labels == i] = 255
+
+    ys, xs = np.where(clean > 0)
+
+    if len(xs) == 0:
+        raise ValueError("No handwriting detected.")
+
+    crop = clean[
+        ys.min():ys.max()+1,
+        xs.min():xs.max()+1
+    ]
+
+    h, w = crop.shape
+    ratio = w / max(h, 1)
+
+    # Correct excessively wide handwriting
+    height_scale = np.clip(ratio / 2.5, 1.0, 2.0)
+
+    adjusted = cv2.resize(
+        crop,
+        (w, max(1, round(h * height_scale))),
+        interpolation=cv2.INTER_LINEAR
+    )
+
+    tensor = tf.image.resize_with_pad(
+        adjusted[..., None],
+        64, 64,
+        antialias=True
+    ).numpy().squeeze()
+
+    canvas = np.clip(tensor, 0, 255).astype(np.uint8)
+
+    # Adaptive correction for thin strokes
+    mask = (canvas > 100).astype(np.uint8)
+
+    if np.any(mask):
+        distance = cv2.distanceTransform(
+            mask, cv2.DIST_L2, 5
+        )
+
+        if distance.max() < 2.0:
+            kernel = cv2.getStructuringElement(
+                cv2.MORPH_CROSS, (3, 3)
+            )
+            canvas = cv2.dilate(
+                canvas, kernel, iterations=1
+            )
+
+    inp = canvas.astype(np.float32) / 255.0
+
+    return inp[..., None], canvas, crop
+
+
 def predict_and_display(image, model, mapping, source_name):
-    input_tensor, processed, cropped_preview = preprocess_image(image)
+    if source_name == "Uploaded Image":
+        input_tensor, processed, cropped_preview = preprocess_uploaded_image(image)
+    else:
+        input_tensor, processed, cropped_preview = preprocess_image(image)
 
     prediction = model.predict(
         np.expand_dims(input_tensor, axis=0),
