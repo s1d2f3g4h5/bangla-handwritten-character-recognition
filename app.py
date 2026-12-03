@@ -22,6 +22,7 @@ APP_DIR = Path(__file__).parent
 MODEL_PATH = APP_DIR / "bangla_hcr_final.keras"
 MAPPING_PATH = APP_DIR / "class_mapping.csv"
 
+
 # ==========================================
 # LOAD MODEL AND CLASS MAPPING
 # ==========================================
@@ -57,152 +58,139 @@ def load_mapping():
 
 
 # ==========================================
-# FOREGROUND EXTRACTION
+# TRAINING-MATCHED PREPROCESSING
+# Mirrors the preprocessing shown in the original
+# Bangla_HCR_CNN_Project notebook.
 # ==========================================
 
-def _remove_tiny_components(binary):
-    """Remove only very small isolated noise; preserve character parts."""
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(
-        binary, connectivity=8
-    )
+def preprocess_image(image):
+    # STEP 1: EXIF correction and grayscale
+    original = ImageOps.exif_transpose(image).convert("L")
+    gray = np.asarray(original, dtype=np.uint8)
 
-    if count <= 1:
-        return binary
+    # STEP 2: Blur and Otsu threshold
+    blurred = cv2.GaussianBlur(gray, (3, 3), 0)
 
-    areas = stats[1:, cv2.CC_STAT_AREA]
-    if len(areas) == 0:
-        return binary
-
-    largest_area = int(areas.max())
-    # Conservative threshold: retain small detached Bengali marks.
-    min_area = max(3, int(largest_area * 0.002))
-
-    cleaned = np.zeros_like(binary)
-    for component_id in range(1, count):
-        area = int(stats[component_id, cv2.CC_STAT_AREA])
-        if area >= min_area:
-            cleaned[labels == component_id] = 255
-
-    return cleaned
-
-
-def _extract_ink(gray, source_name):
-    """
-    Return a white-ink-on-black binary image.
-    Uploaded photos use local background compensation to reduce paper
-    shading; clean canvas input uses Otsu thresholding.
-    """
-    h, w = gray.shape
     border = np.concatenate([
-        gray[0, :], gray[-1, :], gray[:, 0], gray[:, -1]
+        blurred[0, :],
+        blurred[-1, :],
+        blurred[:, 0],
+        blurred[:, -1]
     ])
-    border_median = float(np.median(border))
 
-    if border_median >= 127:
-        # Dark handwriting on light paper/canvas.
-        if source_name == "Uploaded Image":
-            # Estimate uneven paper illumination and extract dark ink
-            # relative to its local background.
-            sigma = max(8.0, min(h, w) / 35.0)
-            background = cv2.GaussianBlur(
-                gray, (0, 0), sigmaX=sigma, sigmaY=sigma
-            )
-            dark_ink = cv2.subtract(background, gray)
+    background = np.median(border)
 
-            # Otsu on the background-corrected ink response.
-            _, binary = cv2.threshold(
-                dark_ink, 0, 255,
-                cv2.THRESH_BINARY + cv2.THRESH_OTSU
-            )
-
-            # If the local contrast is weak, fall back to adaptive threshold.
-            if cv2.countNonZero(binary) < max(20, int(h * w * 0.00001)):
-                block = max(31, (min(h, w) // 8) | 1)
-                block = min(block, 101)
-                if block % 2 == 0:
-                    block += 1
-                binary = cv2.adaptiveThreshold(
-                    gray, 255,
-                    cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-                    cv2.THRESH_BINARY_INV,
-                    block, 11
-                )
-        else:
-            # Clean white canvas with dark strokes.
-            _, binary = cv2.threshold(
-                gray, 0, 255,
-                cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
-            )
-    else:
-        # White handwriting on a dark background.
+    if background > 127:
         _, binary = cv2.threshold(
-            gray, 0, 255,
+            blurred, 0, 255,
+            cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
+        )
+    else:
+        _, binary = cv2.threshold(
+            blurred, 0, 255,
             cv2.THRESH_BINARY + cv2.THRESH_OTSU
         )
 
-    binary = _remove_tiny_components(binary)
-    return binary
+    # STEP 3: Remove long paper grid lines
+    h, w = binary.shape
 
+    horizontal_kernel = cv2.getStructuringElement(
+        cv2.MORPH_RECT,
+        (max(25, w // 3), 1)
+    )
 
-def preprocess_image(image, source_name):
-    """
-    Extract the handwritten character, crop to its foreground bounds,
-    add proportional padding, then resize to the CNN's 64x64 input.
-    """
-    gray_image = ImageOps.exif_transpose(image).convert("L")
-    gray = np.asarray(gray_image, dtype=np.uint8)
+    horizontal_lines = cv2.morphologyEx(
+        binary,
+        cv2.MORPH_OPEN,
+        horizontal_kernel
+    )
 
-    binary = _extract_ink(gray, source_name)
+    vertical_kernel = cv2.getStructuringElement(
+        cv2.MORPH_RECT,
+        (1, max(25, h // 3))
+    )
 
-    ys, xs = np.where(binary > 0)
+    vertical_lines = cv2.morphologyEx(
+        binary,
+        cv2.MORPH_OPEN,
+        vertical_kernel
+    )
+
+    clean = cv2.subtract(
+        binary,
+        cv2.bitwise_or(horizontal_lines, vertical_lines)
+    )
+
+    # STEP 4: Remove only tiny components (training threshold: area >= 3)
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+        clean,
+        connectivity=8
+    )
+
+    filtered = np.zeros_like(clean)
+
+    for component_id in range(1, num_labels):
+        area = stats[component_id, cv2.CC_STAT_AREA]
+        if area >= 3:
+            filtered[labels == component_id] = 255
+
+    # STEP 5: Character bounding box and 12% proportional padding
+    ys, xs = np.where(filtered > 0)
+
     if len(xs) == 0 or len(ys) == 0:
         raise ValueError(
-            "No handwriting detected. Use a clearer image with stronger "
-            "contrast between the writing and background."
+            "No handwriting detected. Use a clearer, closer image."
         )
 
     x1, x2 = int(xs.min()), int(xs.max()) + 1
     y1, y2 = int(ys.min()), int(ys.max()) + 1
 
-    # Crop only the detected ink region.
-    crop = binary[y1:y2, x1:x2]
+    pad_x = max(5, int((x2 - x1) * 0.12))
+    pad_y = max(5, int((y2 - y1) * 0.12))
 
-    # Add padding around the character without shrinking it unnecessarily.
-    crop_h, crop_w = crop.shape
-    pad = max(4, int(max(crop_h, crop_w) * 0.12))
-    canvas_h = crop_h + 2 * pad
-    canvas_w = crop_w + 2 * pad
+    x1 = max(0, x1 - pad_x)
+    x2 = min(w, x2 + pad_x)
+    y1 = max(0, y1 - pad_y)
+    y2 = min(h, y2 + pad_y)
 
-    padded = np.zeros((canvas_h, canvas_w), dtype=np.uint8)
-    padded[pad:pad + crop_h, pad:pad + crop_w] = crop
+    cropped = filtered[y1:y2, x1:x2]
 
-    # Convert binary image to the same white-ink / black-background
-    # polarity used by the inference preprocessing.
-    model_image = Image.fromarray(padded, mode="L")
+    if cropped.size == 0:
+        raise ValueError("Detected handwriting crop is empty.")
 
-    tensor = tf.convert_to_tensor(
-        np.asarray(model_image)[..., None],
-        dtype=tf.uint8
+    # STEP 6: Exact training resize: max dimension = 52
+    ch, cw = cropped.shape
+    scale = 52 / max(ch, cw)
+
+    new_w = max(1, int(cw * scale))
+    new_h = max(1, int(ch * scale))
+
+    resized = cv2.resize(
+        cropped,
+        (new_w, new_h),
+        interpolation=cv2.INTER_AREA
     )
 
-    # Preserve aspect ratio and center the cropped character.
-    tensor = tf.image.resize_with_pad(
-        tensor,
-        64,
-        64,
-        method="bilinear"
+    # Exact training canvas: black 64x64, centered
+    canvas = np.zeros((64, 64), dtype=np.uint8)
+
+    start_x = (64 - new_w) // 2
+    start_y = (64 - new_h) // 2
+
+    canvas[
+        start_y:start_y + new_h,
+        start_x:start_x + new_w
+    ] = resized
+
+    # Exact training normalization
+    image_array = canvas.astype(np.float32) / 255.0
+    input_image = image_array[..., None]
+
+    return (
+        input_image,
+        canvas,
+        cropped
     )
-
-    tensor = tf.cast(tensor, tf.float32) / 255.0
-    tensor = tf.ensure_shape(tensor, (64, 64, 1))
-
-    processed_preview = np.clip(
-        tensor.numpy()[:, :, 0] * 255.0,
-        0,
-        255
-    ).astype(np.uint8)
-
-    return tensor.numpy(), processed_preview, Image.fromarray(crop)
 
 
 # ==========================================
@@ -210,9 +198,7 @@ def preprocess_image(image, source_name):
 # ==========================================
 
 def predict_and_display(image, model, mapping, source_name):
-    input_tensor, processed, cropped_preview = preprocess_image(
-        image, source_name
-    )
+    input_tensor, processed, cropped_preview = preprocess_image(image)
 
     prediction = model.predict(
         np.expand_dims(input_tensor, axis=0),
@@ -235,23 +221,25 @@ def predict_and_display(image, model, mapping, source_name):
     st.divider()
     st.subheader("Prediction Results")
 
-    best_index = int(top_indices[0])
-    best_class = best_index + 1
-    best_label = labels.get(best_class, "").strip()
-
     col1, col2 = st.columns(2)
+
     with col1:
         st.image(
             cropped_preview,
             caption="Detected handwriting crop",
             width=180
         )
+
     with col2:
         st.image(
             processed,
-            caption=f"64×64 CNN Input — {source_name}",
+            caption=f"Training-matched 64×64 Input — {source_name}",
             width=180
         )
+
+    best_index = int(top_indices[0])
+    best_class = best_index + 1
+    best_label = labels.get(best_class, "").strip()
 
     st.metric(
         "Predicted Character",
@@ -272,8 +260,7 @@ def predict_and_display(image, model, mapping, source_name):
 
     if prediction[best_index] < 0.50:
         st.warning(
-            "Model is uncertain. Try writing the character more clearly "
-            "or uploading a closer, well-lit image."
+            "Model is uncertain. Try a clearer, closer image."
         )
 
 
@@ -297,8 +284,8 @@ draw_tab, upload_tab = st.tabs([
 with draw_tab:
     st.markdown("### Touchscreen Writing Pad")
     st.write(
-        "সাদা জায়গার মধ্যে আঙুল, Stylus অথবা Mouse দিয়ে "
-        "একটি বাংলা অক্ষর লিখুন। লেখা শেষ হলে Predict চাপুন।"
+        "সাদা জায়গার মধ্যে একটি বাংলা অক্ষর লিখুন। "
+        "লেখা শেষ হলে Predict চাপুন।"
     )
 
     stroke_width = st.slider(
@@ -361,8 +348,7 @@ with draw_tab:
 with upload_tab:
     st.markdown("### Upload Handwriting Image")
     st.write(
-        "কাগজের ওপর একটি অক্ষর লিখে কাছ থেকে, ভালো আলোতে ছবি তুলুন। "
-        "অক্ষরের চারপাশে অতিরিক্ত ফাঁকা জায়গা থাকলেও চলবে।"
+        "কাগজের ওপর একটি অক্ষর লিখে কাছ থেকে, ভালো আলোতে ছবি তুলুন।"
     )
 
     uploaded_file = st.file_uploader(
